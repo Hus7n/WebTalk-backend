@@ -6,6 +6,8 @@ interface User {
   socket: WebSocket;
   room: string;
   id: string;
+  displayName: string;
+  isTyping: boolean;
 }
 
 const app = express();
@@ -19,19 +21,50 @@ const wss = new WebSocketServer({ server });
 
 let allSockets: User[] = [];
 
-/** Broadcast current user count to all users in a room */
+function getRoomUsers(roomId: string) {
+  return allSockets
+    .filter((u) => u.room === roomId)
+    .map((u) => ({ userId: u.id, displayName: u.displayName }));
+}
+
+function getTypingUsers(roomId: string) {
+  return allSockets
+    .filter((u) => u.room === roomId && u.isTyping)
+    .map((u) => ({ userId: u.id, displayName: u.displayName }));
+}
+
+/** Broadcast current user count + participant list to all users in a room */
 function broadcastUserCount(roomId: string) {
-  const count = allSockets.filter((u) => u.room === roomId).length;
+  const users = getRoomUsers(roomId);
   allSockets
     .filter((u) => u.room === roomId)
     .forEach((u) => {
       u.socket.send(
         JSON.stringify({
           type: "userCount",
-          payload: { count },
+          payload: { count: users.length, users },
         })
       );
     });
+}
+
+/** Broadcast typing state to all users in a room */
+function broadcastTypingState(roomId: string) {
+  const typingUsers = getTypingUsers(roomId);
+  allSockets
+    .filter((u) => u.room === roomId)
+    .forEach((u) => {
+      u.socket.send(
+        JSON.stringify({
+          type: "typing:state",
+          payload: { typingUsers },
+        })
+      );
+    });
+}
+
+function safeName(raw: unknown): string {
+  return typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 32) : "Guest";
 }
 
 /** Heartbeat for keeping connections alive */
@@ -46,16 +79,36 @@ wss.on("connection", (socket) => {
   socket.on("pong", heartbeat);
 
   socket.on("message", (message) => {
-    const parsedMessage = JSON.parse(message.toString());
+    let parsedMessage: any;
+    try {
+      parsedMessage = JSON.parse(message.toString());
+    } catch {
+      return;
+    }
 
     // User joins a room
     if (parsedMessage.type === "join") {
+      const roomId = parsedMessage.payload?.roomId;
+      if (typeof roomId !== "string" || !roomId.trim()) return;
+
+      // If this socket was already in a room, remove old entry first
+      const existing = allSockets.find((u) => u.socket === socket);
+      if (existing) {
+        const oldRoom = existing.room;
+        allSockets = allSockets.filter((u) => u.socket !== socket);
+        broadcastUserCount(oldRoom);
+        broadcastTypingState(oldRoom);
+      }
+
       const userId = Math.random().toString(36).substring(2, 10);
+      const displayName = safeName(parsedMessage.payload?.displayName);
 
       allSockets.push({
         socket,
-        room: parsedMessage.payload.roomId,
+        room: roomId,
         id: userId,
+        displayName,
+        isTyping: false,
       });
 
       socket.send(
@@ -65,7 +118,28 @@ wss.on("connection", (socket) => {
         })
       );
 
-      broadcastUserCount(parsedMessage.payload.roomId);
+      broadcastUserCount(roomId);
+      return;
+    }
+
+    // Display-name rename broadcast
+    if (parsedMessage.type === "user:rename") {
+      const sender = allSockets.find((u) => u.socket === socket);
+      if (!sender) return;
+
+      sender.displayName = safeName(parsedMessage.payload?.displayName);
+      broadcastUserCount(sender.room);
+      broadcastTypingState(sender.room);
+      return;
+    }
+
+    // Typing indicator update
+    if (parsedMessage.type === "typing:update") {
+      const sender = allSockets.find((u) => u.socket === socket);
+      if (!sender) return;
+
+      sender.isTyping = Boolean(parsedMessage.payload?.isTyping);
+      broadcastTypingState(sender.room);
       return;
     }
 
@@ -73,6 +147,9 @@ wss.on("connection", (socket) => {
     if (parsedMessage.type === "chat") {
       const sender = allSockets.find((u) => u.socket === socket);
       if (!sender) return;
+
+      const text = parsedMessage.payload?.message;
+      if (typeof text !== "string") return;
 
       allSockets
         .filter((u) => u.room === sender.room)
@@ -82,7 +159,8 @@ wss.on("connection", (socket) => {
               type: "chat",
               payload: {
                 senderId: sender.id,
-                message: parsedMessage.payload.message,
+                senderName: sender.displayName,
+                message: text,
               },
             })
           );
@@ -95,6 +173,9 @@ wss.on("connection", (socket) => {
       const sender = allSockets.find((u) => u.socket === socket);
       if (!sender) return;
 
+      const audio = parsedMessage.payload?.audio;
+      if (typeof audio !== "string") return;
+
       allSockets
         .filter((u) => u.room === sender.room)
         .forEach((u) => {
@@ -103,7 +184,10 @@ wss.on("connection", (socket) => {
               type: "audio-message",
               payload: {
                 senderId: sender.id,
-                audio: parsedMessage.payload.audio, // base64 string or blob
+                senderName: sender.displayName,
+                audio, // base64 data URL (or legacy blob string)
+                audioDuration: parsedMessage.payload?.audioDuration,
+                waveform: parsedMessage.payload?.waveform,
               },
             })
           );
@@ -119,6 +203,7 @@ wss.on("connection", (socket) => {
       allSockets = allSockets.filter((u) => u.socket !== socket);
 
       broadcastUserCount(roomId);
+      broadcastTypingState(roomId);
     }
   });
 });
